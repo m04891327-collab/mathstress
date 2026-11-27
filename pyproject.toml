@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
-    { name = "Your Name", email = "you@example.com" }
+    { name = "guhumiaomiao", email = "m04891327-collab@users.noreply.github.com" }
 ]
 keywords = ["mathematics", "benchmark", "llm-evaluation", "reasoning", "procedural-generation"]
 classifiers = [
