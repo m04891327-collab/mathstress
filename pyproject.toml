@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mathstress"
+version = "0.1.0"
+description = "Procedural, contamination-free dynamic mathematical & algorithmic reasoning benchmark generator for LLMs and human practice."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Your Name", email = "you@example.com" }
+]
+keywords = ["mathematics", "benchmark", "llm-evaluation", "reasoning", "procedural-generation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Education",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+symbolic = ["sympy>=1.12"]
+
+[project.scripts]
+mathstress = "mathstress.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
