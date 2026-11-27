@@ -23,7 +23,7 @@ class DynamicGraphGenerator(ProblemGenerator):
             )
 
         rng = random.Random(config.seed)
-        num_nodes = min(4 + config.level, 12)
+        num_nodes = min(4 + config.level // 2, 30)
         steps = 3 + 2 * config.level
 
         # Each node u has two outgoing edges: primary (0) and secondary (1), plus a toggle state

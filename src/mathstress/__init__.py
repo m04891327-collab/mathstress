@@ -1,8 +1,14 @@
 """MathStress: Procedural mathematical reasoning benchmark & practice toolkit."""
 
 from mathstress.core import DifficultyConfig, Problem, ProblemGenerator
-from mathstress.generators.graph_walk import DynamicGraphGenerator
-from mathstress.generators.sequence import PiecewiseSequenceGenerator
+from mathstress.generators import (
+    DynamicGraphGenerator,
+    IntegralDerivativeGenerator,
+    OdeDerivativeGenerator,
+    PiecewiseSequenceGenerator,
+    PiecewiseSmoothGenerator,
+    TaylorLimitGenerator,
+)
 
 __all__ = [
     "DifficultyConfig",
@@ -10,5 +16,9 @@ __all__ = [
     "ProblemGenerator",
     "PiecewiseSequenceGenerator",
     "DynamicGraphGenerator",
+    "TaylorLimitGenerator",
+    "PiecewiseSmoothGenerator",
+    "OdeDerivativeGenerator",
+    "IntegralDerivativeGenerator",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
