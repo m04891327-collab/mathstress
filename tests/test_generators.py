@@ -284,6 +284,42 @@ class TestEvaluatorUtilities(unittest.TestCase):
             self.assertNotIn(1, called_levels)
             self.assertEqual(res["last_100_level"], 1)
 
+    def test_coarse_only_speculative_waves(self) -> None:
+        # Model gets 100% up to L13, 0% at L21+ -> coarse_only should finish in 2 waves without fine sweep
+        def mock_eval(lvl: int, seed: int, prob) -> dict:
+            ok = lvl <= 13
+            return {
+                "model": "mock/XL-Fib",
+                "task": "taylor_limit",
+                "problem_id": prob.problem_id,
+                "level": lvl,
+                "seed": seed,
+                "ground_truth": prob.answer,
+                "predicted": prob.answer if ok else "0",
+                "correct": ok,
+                "elapsed_sec": 0.1,
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "error": None,
+            }
+
+        res = run_adaptive_probe(
+            model="mock/XL-Fib",
+            task="taylor_limit",
+            base_url="http://mock",
+            api_key="mock",
+            samples_per_level=5,
+            coarse_only=True,
+            speculative_waves=True,
+            eval_fn=mock_eval,
+            verbose=False,
+        )
+        tested = [d["level"] for d in res["levels"]]
+        # Only Fibonacci wave points tested: [1, 3, 8, 13, 21, 34, 55, 89], zero fine-sweep points!
+        self.assertEqual(tested, [1, 3, 8, 13, 21, 34, 55, 89])
+        self.assertEqual(res["last_100_level"], 13)
+        self.assertEqual(res["collapse_level"], 21)
+
 
 if __name__ == "__main__":
     unittest.main()

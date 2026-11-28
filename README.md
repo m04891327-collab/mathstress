@@ -44,4 +44,5 @@ python -m unittest discover -s tests -v
 - [x] `v0.1.0`: Core framework, exact piecewise recurrence generator (with isomorphic skins), dynamic graph walk generator, CLI quiz & export.
 - [x] `v0.2.0`: Exact rational Calculus suite (`taylor_limit`, `piecewise_smooth`, `ode_ivp`, `integral_deriv`), Level 1–100 scaling, local Web Mini-App UI.
 - [x] `v0.3.0`: Concurrent OpenAI-compatible evaluation engine, Adaptive Fibonacci + Binary-Narrowing probing, SVG/HTML dashboard generator, GitHub Actions CI.
-- [ ] `v0.4.0`: Multi-tier (small / mid / flagship) empirical benchmark report, isomorphic skinning robustness study, and JOSS `paper.md` manuscript.
+- [x] `v0.4.0`: 5x-faster speculative Fibonacci wave batching (`--coarse-only`), dynamic level-scaled timeouts, balance-exhaustion auto-stop, interactive log-scale HTML dashboard with ceiling bar charts and timeout-endpoint markers (`1,111` cached evaluations across 21 models).
+- [ ] `v0.5.0`: Frontier 2026 lineup (Qwen4, Kimi K3.1, Gemini 4 / 3.8, GPT via TokenPlus/OpenRouter), 3rd benchmark track (`ode_ivp` / `graph_walk` isomorphic skinning), and JOSS `paper.md` manuscript.

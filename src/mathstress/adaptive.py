@@ -23,7 +23,27 @@ _FATAL_HTTP_CODES = ("HTTP 401", "HTTP 402", "HTTP 403", "HTTP 404")
 def _is_fatal_error(err: str | None) -> bool:
     if not err:
         return False
-    return any(code in err for code in _FATAL_HTTP_CODES)
+    low = err.lower()
+    if any(code in err for code in _FATAL_HTTP_CODES):
+        return True
+    return ("insufficient" in low and "balance" in low) or ("余额不足" in err)
+
+
+def _is_timeout_error(err: str | None) -> bool:
+    if not err:
+        return False
+    low = err.lower()
+    return "timed out" in low or "timeout" in low
+
+
+def _dynamic_timeout(level: int, base_timeout: int) -> int:
+    """Honor the user-specified per-request budget at every difficulty level.
+
+    Shrinking the timeout on low levels (the previous 60s cap) caused false 0%
+    collapses when five concurrent calls queued behind a cold provider.  The
+    CLI ``--timeout`` value is the contract, so return it unchanged.
+    """
+    return base_timeout
 
 
 def _load_valid_cache(cache_path: str) -> dict[tuple[str, str, int, int], dict[str, Any]]:
@@ -47,6 +67,31 @@ def _load_valid_cache(cache_path: str) -> dict[tuple[str, str, int, int], dict[s
     return cache
 
 
+def _load_summary_cache(cache_path: str) -> dict[tuple[str, str, int, int], dict[str, Any]]:
+    """Load both error-free records and genuine timeout records (excluding SSL/429/402/403)."""
+    cache: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+    if not os.path.exists(cache_path):
+        return cache
+    with open(cache_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                err = rec.get("error")
+                if err is not None and not _is_timeout_error(err):
+                    continue  # Skip SSL disconnects, HTTP 402/403/429
+                key = (rec["model"], rec["task"], int(rec["level"]), int(rec["seed"]))
+                # Prefer error-free record over a previous timeout record for the same key
+                if key in cache and cache[key].get("error") is None and err is not None:
+                    continue
+                cache[key] = rec
+            except Exception:
+                continue
+    return cache
+
+
 def run_adaptive_probe(
     model: str,
     task: str,
@@ -58,6 +103,8 @@ def run_adaptive_probe(
     timeout: int = 150,
     max_workers: int = 3,
     max_fine_span: int = 8,
+    coarse_only: bool = False,
+    speculative_waves: bool = True,
     extra_body: dict[str, Any] | None = None,
     cache_path: str | None = None,
     extra_cache_paths: list[str] | None = None,
@@ -90,9 +137,10 @@ def run_adaptive_probe(
 
     level_results: dict[int, dict[str, Any]] = {}
     fatal_aborted = False
+    fatal_error: str | None = None
 
     def _eval_level(lvl: int) -> dict[str, Any]:
-        nonlocal fatal_aborted
+        nonlocal fatal_aborted, fatal_error
         if lvl in level_results:
             return level_results[lvl]
 
@@ -120,7 +168,7 @@ def run_adaptive_probe(
                     user_prompt=prob.prompt,
                     max_tokens=max_tokens,
                     temperature=0.0,
-                    timeout=timeout,
+                    timeout=_dynamic_timeout(lv, timeout),
                     max_retries=2,
                     extra_body=extra_body,
                 )
@@ -147,19 +195,24 @@ def run_adaptive_probe(
                 for fut in as_completed(futs):
                     rec = fut.result()
                     new_recs.append(rec)
-                    # Only persist valid error-free responses to reusable cache
-                    if rec.get("error") is None:
+                    # Persist error-free responses AND genuine timeout records (never SSL/429/402/403)
+                    err = rec.get("error")
+                    if err is None or _is_timeout_error(err):
                         with cache_lock:
                             if cache_path:
                                 with open(cache_path, "a", encoding="utf-8") as cf:
                                     cf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                            cache[(model, task, int(rec["level"]), int(rec["seed"]))] = rec
+                            if err is None:
+                                cache[(model, task, int(rec["level"]), int(rec["seed"]))] = rec
 
         recs = sorted(cached_recs + new_recs, key=lambda r: r["seed"])
         n = max(1, len(recs))
         correct = sum(1 for r in recs if r["correct"])
         errors = sum(1 for r in recs if r.get("error") is not None)
-        fatal_cnt = sum(1 for r in recs if _is_fatal_error(r.get("error")))
+        fatal_recs = [r for r in recs if _is_fatal_error(r.get("error"))]
+        fatal_cnt = len(fatal_recs)
+        if fatal_cnt:
+            fatal_error = fatal_recs[0].get("error")
         if fatal_cnt == len(recs) and len(recs) > 0:
             fatal_aborted = True
 
@@ -186,30 +239,68 @@ def run_adaptive_probe(
             )
         return summary
 
-    # --- Stage 1: Fibonacci Coarse Sweep ---
+    # --- Stage 1: Fibonacci Coarse Sweep (sequential or fast speculative waves) ---
     if verbose:
-        print(f"\n>>> [1/3 Coarse Fibonacci] {model} on {task}", flush=True)
+        mode_tag = "Coarse-Only Fibonacci" if coarse_only else "1/3 Coarse Fibonacci"
+        print(f"\n>>> [{mode_tag}] {model} on {task}", flush=True)
     last_100: int | None = None
     last_nonzero: int | None = None
     first_zero: int | None = None
 
-    for flvl in FIBONACCI_LEVELS:
-        res = _eval_level(flvl)
-        if fatal_aborted:
-            if verbose:
-                print(f"  [ABORT] {model} returned fatal HTTP 401/402/403/404; skipping.", flush=True)
-            break
-        if res["accuracy"] == 100.0:
-            last_100 = flvl
-            last_nonzero = flvl
-        elif res["accuracy"] > 0.0:
-            last_nonzero = flvl
-        else:
-            first_zero = flvl
-            break
+    if coarse_only and speculative_waves:
+        # Speculative Wave 1: probe [1, 3, 8, 13] in parallel -> ~4x faster wall-clock!
+        wave1 = (1, 3, 8, 13)
+        with ThreadPoolExecutor(max_workers=len(wave1)) as wpool:
+            w1_res = {lv: fut.result() for lv, fut in [(lv, wpool.submit(_eval_level, lv)) for lv in wave1]}
 
-    # --- Stage 2: Binary Narrowing (when bracket [lo, hi] is wide) ---
-    if not fatal_aborted and last_nonzero is not None:
+        if not fatal_aborted:
+            extra_to_run: list[int] = []
+            if w1_res[1]["accuracy"] > 0.0 and w1_res[3]["accuracy"] == 0.0:
+                extra_to_run.append(2)
+            if w1_res[3]["accuracy"] > 0.0 and w1_res[8]["accuracy"] == 0.0:
+                extra_to_run.append(5)
+            if extra_to_run:
+                with ThreadPoolExecutor(max_workers=len(extra_to_run)) as epool:
+                    list(epool.map(_eval_level, extra_to_run))
+
+            if w1_res[13]["accuracy"] > 0.0 and not fatal_aborted:
+                wave2 = (21, 34, 55, 89)
+                with ThreadPoolExecutor(max_workers=len(wave2)) as wpool2:
+                    list(wpool2.map(_eval_level, wave2))
+
+        for flvl in FIBONACCI_LEVELS:
+            if flvl not in level_results:
+                continue
+            res = level_results[flvl]
+            if res["accuracy"] == 100.0:
+                last_100 = flvl
+                last_nonzero = flvl
+            elif res["accuracy"] > 0.0:
+                last_nonzero = flvl
+            elif first_zero is None:
+                first_zero = flvl
+    else:
+        for flvl in FIBONACCI_LEVELS:
+            res = _eval_level(flvl)
+            if fatal_aborted:
+                if verbose:
+                    print(
+                        f"  [ABORT] {model} stopped by fatal API error (HTTP 401/402/403/404 or insufficient balance): "
+                        f"{fatal_error}; skipping.",
+                        flush=True,
+                    )
+                break
+            if res["accuracy"] == 100.0:
+                last_100 = flvl
+                last_nonzero = flvl
+            elif res["accuracy"] > 0.0:
+                last_nonzero = flvl
+            else:
+                first_zero = flvl
+                break
+
+    # --- Stage 2 & 3: Binary Narrowing + Fine Dense Sweep (skipped when coarse_only=True) ---
+    if not coarse_only and not fatal_aborted and last_nonzero is not None:
         lo = last_100 if last_100 is not None else 1
         hi = first_zero if first_zero is not None else 100
 
@@ -260,6 +351,7 @@ def run_adaptive_probe(
         "last_100_level": last_100,
         "collapse_level": next((d["level"] for d in ordered if d["accuracy"] == 0.0), None),
         "fatal_aborted": fatal_aborted,
+        "fatal_error": fatal_error,
     }
 
 
@@ -305,6 +397,7 @@ def run_parallel_models_adaptive(
     model_concurrency: int = 3,
     per_model_workers: int = 2,
     max_fine_span: int = 8,
+    coarse_only: bool = False,
     save_dir: str = "eval_results",
     verbose: bool = True,
 ) -> list[dict[str, Any]]:
@@ -337,6 +430,7 @@ def run_parallel_models_adaptive(
             timeout=timeout,
             max_workers=per_model_workers,
             max_fine_span=max_fine_span,
+            coarse_only=coarse_only,
             extra_body=extra_body,
             cache_path=cache_file,
             extra_cache_paths=[legacy_cache],
