@@ -1,16 +1,22 @@
 # MathStress
 
-**MathStress** is an open-source, contamination-free procedural benchmark generator for stress-testing Large Language Model (LLM) reasoning—and for interactive human math practice.
+**MathStress** is a zero-dependency, contamination-free procedural benchmark generator and adaptive evaluation suite for stress-testing Large Language Model (LLM) mathematical reasoning—and for interactive human calculus practice.
 
-Instead of relying on static, saturated datasets, MathStress procedurally synthesizes mathematically exact problems with **continuously scalable difficulty** (depth, branching, state size) and **isomorphic representations** (same underlying math rendered as a recurrence, iterated function, or word problem).
+Instead of relying on static, saturated datasets, MathStress procedurally synthesizes mathematically exact problems with **continuously scalable difficulty (`Level 1` – `Level 100`)** and **isomorphic surface representations** (`math`, `function`, `story`).
 
 ## Key Features
-- **Zero-Contamination Procedural Generation**: Seed-controlled reproducible instances.
-- **Exact Ground-Truth Solver**: Uses exact rational arithmetic (`fractions.Fraction`) and deterministic graph algorithms—no floating-point drift.
-- **Isomorphic Skinning**: Render the exact same mathematical instance across multiple surface forms (`math`, `function`, `story`) to test structural understanding vs. pattern matching.
-- **Dual Mode**:
-  - `generate`: Export JSONL benchmark suites for LLM evaluation.
-  - `play`: Interactive CLI quiz mode for human self-practice with step-by-step traces.
+- **Zero External Dependencies**: Pure Python 3.10+ standard library (`fractions.Fraction` exact rational power series engine $\mathbb{Q}[x]/(x^{N+1})$, deterministic graph simulator, stdlib HTTP client, and native SVG/HTML plotting).
+- **6 Scalable Problem Generators**:
+  - `taylor_limit`: High-order cancellation $0/0$ limits via exact nested Taylor expansions (up to 35th order at Level 100).
+  - `piecewise_smooth`: Multi-knot $C^k$ smoothness parameter-inversion problems.
+  - `ode_ivp`: High-order derivatives $y^{(n)}(0)$ of variable-coefficient linear ODE IVPs (up to 102nd order).
+  - `integral_deriv`: High-order derivatives $F^{(k)}(0)$ of nested variable-limit integrals.
+  - `sequence`: Exact piecewise-linear recurrence / iterated function evaluation (`math` / `function` / `story` skins).
+  - `graph_walk`: Dynamic toggling-switch directed graph state tracking (`math` / `story` skins).
+- **Adaptive Coarse-to-Fine Phase-Transition Probing (`adaptive.py`)**:
+  - 3-stage algorithm: **Fibonacci Coarse Sweep** (`1, 2, 3, 5, 8, 13, 21, 34, 55, 89`) → **Binary Narrowing** → **Dense Fine Sweep** until two consecutive `0%` levels.
+  - Fault-tolerant per-model JSONL caching (automatically ignores transient SSL/timeout/429 errors) and multi-model concurrent execution.
+- **Built-in Local Web Mini-App (`web.py`)**: Interactive human self-practice quiz, manual copy-to-LLM mode, and live OpenAI-compatible API stress testing with downloadable SVG charts.
 
 ## Quickstart
 
@@ -18,11 +24,14 @@ Instead of relying on static, saturated datasets, MathStress procedurally synthe
 # Install in editable mode
 pip install -e .
 
-# Generate a batch of problems for LLM evaluation
-python -m mathstress.cli generate --task sequence --difficulty 3 --count 5 --skin math
+# Launch the interactive local web mini-app (or double-click run_mathstress.bat on Windows)
+python -m mathstress.cli web
 
-# Play an interactive self-quiz (human mode!)
-python -m mathstress.cli play --task sequence --difficulty 2
+# Generate reproducible problems from CLI
+python -m mathstress.cli generate --task taylor_limit --difficulty 12 --count 3 --show-answer
+
+# Run adaptive multi-model evaluation (requires .env with OpenAI-compatible API key)
+python scripts/run_turbo_full_benchmark.py --group tier1_fast --model-concurrency 4 --per-model-workers 5
 ```
 
 ## Running Tests
@@ -33,5 +42,6 @@ python -m unittest discover -s tests -v
 
 ## Roadmap
 - [x] `v0.1.0`: Core framework, exact piecewise recurrence generator (with isomorphic skins), dynamic graph walk generator, CLI quiz & export.
-- [ ] `v0.2.0`: Symbolic calculus generator (SymPy-backed derivative/integral/limit perturbations) & LLM evaluation harness with accuracy-collapse plotting.
-- [ ] `v0.3.0`: Linear algebra / matrix transformation chain module.
+- [x] `v0.2.0`: Exact rational Calculus suite (`taylor_limit`, `piecewise_smooth`, `ode_ivp`, `integral_deriv`), Level 1–100 scaling, local Web Mini-App UI.
+- [x] `v0.3.0`: Concurrent OpenAI-compatible evaluation engine, Adaptive Fibonacci + Binary-Narrowing probing, SVG/HTML dashboard generator, GitHub Actions CI.
+- [ ] `v0.4.0`: Multi-tier (small / mid / flagship) empirical benchmark report, isomorphic skinning robustness study, and JOSS `paper.md` manuscript.

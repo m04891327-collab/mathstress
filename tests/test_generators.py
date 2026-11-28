@@ -13,6 +13,8 @@ from mathstress import (
     PiecewiseSmoothGenerator,
     TaylorLimitGenerator,
 )
+from mathstress.adaptive import run_adaptive_probe
+from mathstress.evaluator import extract_final_answer, render_multi_model_svg, render_svg_chart
 from mathstress.generators.calculus import TruncatedSeries
 
 
@@ -104,6 +106,183 @@ class TestCalculusGenerators(unittest.TestCase):
             p = gen.generate(DifficultyConfig(level=100, seed=99))
             self.assertEqual(p.difficulty, 100)
             self.assertTrue(len(p.answer) > 0)
+
+
+class TestEvaluatorUtilities(unittest.TestCase):
+    def test_extract_final_answer(self) -> None:
+        self.assertEqual(extract_final_answer("推导略...\nFINAL_ANSWER: -211/8064"), "-211/8064")
+        self.assertEqual(extract_final_answer(r"答案是 \boxed{-\frac{17}{42}}"), "-17/42")
+        self.assertEqual(extract_final_answer("最终结果为 1024。"), "1024")
+
+    def test_render_svg_chart(self) -> None:
+        svg = render_svg_chart(
+            {
+                "model": "Qwen/Qwen2.5-7B-Instruct",
+                "task": "taylor_limit",
+                "levels": [
+                    {"level": 1, "accuracy": 100.0, "avg_elapsed_sec": 1.2},
+                    {"level": 10, "accuracy": 50.0, "avg_elapsed_sec": 4.5},
+                    {"level": 20, "accuracy": 0.0, "avg_elapsed_sec": 9.1},
+                ],
+            }
+        )
+        self.assertIn("<svg", svg)
+        self.assertIn("Qwen/Qwen2.5-7B-Instruct", svg)
+
+    def test_render_multi_model_svg(self) -> None:
+        svg = render_multi_model_svg(
+            [
+                {"model": "org/Small-7B", "levels": [{"level": 1, "accuracy": 100.0}, {"level": 8, "accuracy": 0.0}]},
+                {"model": "org/Large-2026", "levels": [{"level": 1, "accuracy": 100.0}, {"level": 8, "accuracy": 100.0}]},
+            ],
+            task="taylor_limit",
+        )
+        self.assertIn("Small-7B", svg)
+        self.assertIn("Large-2026", svg)
+
+    def test_adaptive_fibonacci_probing_logic(self) -> None:
+        # Simulate a model that gets 100% for level <= 3, 40% at level 4, and 0% for level >= 5
+        def mock_eval(lvl: int, seed: int, prob) -> dict:
+            if lvl <= 3:
+                ok = True
+            elif lvl == 4:
+                ok = (seed % 5) < 2
+            else:
+                ok = False
+            return {
+                "model": "mock/Model-X",
+                "task": "taylor_limit",
+                "problem_id": prob.problem_id,
+                "level": lvl,
+                "seed": seed,
+                "ground_truth": prob.answer,
+                "predicted": prob.answer if ok else "0",
+                "correct": ok,
+                "elapsed_sec": 0.1,
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "error": None,
+            }
+
+        res = run_adaptive_probe(
+            model="mock/Model-X",
+            task="taylor_limit",
+            base_url="http://mock",
+            api_key="mock",
+            samples_per_level=5,
+            eval_fn=mock_eval,
+            verbose=False,
+        )
+        tested_lvls = [d["level"] for d in res["levels"]]
+        # Coarse: 1, 2, 3, 5 (hits 0%); Fine from 3: 3(cached), 4(40%), 5(cached 0%), 6(0%) -> stops!
+        self.assertEqual(tested_lvls, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(res["last_100_level"], 3)
+        self.assertEqual(res["collapse_level"], 5)
+
+    def test_adaptive_binary_narrowing_saves_calls(self) -> None:
+        # Simulate a strong frontier model: 100% up to L48, 40% at L49, 0% for L>=50
+        def strong_mock(lvl: int, seed: int, prob) -> dict:
+            if lvl <= 48:
+                ok = True
+            elif lvl == 49:
+                ok = (seed % 5) < 2
+            else:
+                ok = False
+            return {
+                "model": "mock/Frontier-2026",
+                "task": "taylor_limit",
+                "problem_id": prob.problem_id,
+                "level": lvl,
+                "seed": seed,
+                "ground_truth": prob.answer,
+                "predicted": prob.answer if ok else "0",
+                "correct": ok,
+                "elapsed_sec": 0.1,
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "error": None,
+            }
+
+        res = run_adaptive_probe(
+            model="mock/Frontier-2026",
+            task="taylor_limit",
+            base_url="http://mock",
+            api_key="mock",
+            samples_per_level=5,
+            max_fine_span=8,
+            eval_fn=strong_mock,
+            verbose=False,
+        )
+        tested_lvls = [d["level"] for d in res["levels"]]
+        # Should find the exact transition around L48-L51 WITHOUT testing every level from 35..43!
+        self.assertIn(49, tested_lvls)
+        self.assertIn(50, tested_lvls)
+        self.assertIn(51, tested_lvls)
+        self.assertLess(len(tested_lvls), 20)
+
+    def test_adaptive_cache_skips_transient_errors(self) -> None:
+        import os
+        import tempfile
+
+        from mathstress.adaptive import _load_valid_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "cache.jsonl")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('{"model":"m","task":"t","level":1,"seed":1,"correct":true,"error":null}\n')
+                f.write('{"model":"m","task":"t","level":2,"seed":2,"correct":false,"error":"SSL EOF"}\n')
+            c = _load_valid_cache(p)
+            self.assertIn(("m", "t", 1, 1), c)
+            self.assertNotIn(("m", "t", 2, 2), c)
+
+    def test_extra_cache_paths_reuse(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = os.path.join(tmp, "legacy.jsonl")
+            # Pre-seed L1 (5 samples, all correct) in legacy cache
+            with open(legacy, "w", encoding="utf-8") as f:
+                for i in range(5):
+                    f.write(
+                        f'{{"model":"mock/Seeded","task":"taylor_limit","problem_id":"p","level":1,'
+                        f'"seed":{2100 + i},"ground_truth":"1","predicted":"1","correct":true,'
+                        f'"elapsed_sec":1.0,"prompt_tokens":10,"completion_tokens":20,"error":null}}\n'
+                    )
+
+            called_levels: list[int] = []
+
+            def fail_after_l1(lvl: int, seed: int, prob) -> dict:
+                called_levels.append(lvl)
+                return {
+                    "model": "mock/Seeded",
+                    "task": "taylor_limit",
+                    "problem_id": prob.problem_id,
+                    "level": lvl,
+                    "seed": seed,
+                    "ground_truth": prob.answer,
+                    "predicted": "0",
+                    "correct": False,
+                    "elapsed_sec": 0.1,
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "error": None,
+                }
+
+            res = run_adaptive_probe(
+                model="mock/Seeded",
+                task="taylor_limit",
+                base_url="http://mock",
+                api_key="mock",
+                samples_per_level=5,
+                base_seed=2000,
+                extra_cache_paths=[legacy],
+                eval_fn=fail_after_l1,
+                verbose=False,
+            )
+            # L1 should be 100% reused from legacy cache, never calling eval_fn!
+            self.assertNotIn(1, called_levels)
+            self.assertEqual(res["last_100_level"], 1)
 
 
 if __name__ == "__main__":

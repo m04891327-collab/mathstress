@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from mathstress.core import DifficultyConfig
+from mathstress.evaluator import EvalConfig, run_evaluation
 from mathstress.generators import (
     DynamicGraphGenerator,
     IntegralDerivativeGenerator,
@@ -92,7 +93,7 @@ HTML_PAGE = """<!DOCTYPE html>
   }
   .tabs {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr 1fr 1fr;
     gap: 8px;
     background: #e9eef7;
     padding: 5px;
@@ -256,6 +257,35 @@ HTML_PAGE = """<!DOCTYPE html>
     overflow-y: auto;
     white-space: pre-wrap;
   }
+  .tabs .tab { font-size: 13px; }
+  table.eval-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 12px;
+    font-size: 13px;
+  }
+  table.eval-table th, table.eval-table td {
+    border-bottom: 1px solid var(--border);
+    padding: 8px 6px;
+    text-align: center;
+  }
+  table.eval-table th { color: var(--muted); font-weight: 600; background: #f8fafc; }
+  .preset-row {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+  .chip {
+    border: 1px solid var(--border);
+    background: #f8fafc;
+    color: var(--text);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .chip:hover { border-color: var(--primary); color: var(--primary); }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -271,10 +301,11 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab active" id="tabHuman" onclick="setMode('human')">自己刷题训练</button>
-    <button class="tab" id="tabAI" onclick="setMode('ai')">AI 压测出题</button>
+    <button class="tab" id="tabAI" onclick="setMode('ai')">手动复制出题</button>
+    <button class="tab" id="tabEval" onclick="setMode('eval')">API 自动压测画图</button>
   </div>
 
-  <div class="card">
+  <div class="card" id="generatorCard">
     <div class="controls">
       <div class="field">
         <label>选择题型板块</label>
@@ -332,6 +363,58 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="trace" id="traceBox"></div>
     </details>
   </div>
+
+  <div class="card hidden" id="evalCard">
+    <div class="controls">
+      <div class="field" style="grid-column: 1 / -1;">
+        <label>API Base URL（官方直连，无需反代）</label>
+        <input type="text" id="evalBaseUrl" value="https://api.siliconflow.cn/v1" />
+        <div class="preset-row">
+          <button class="chip" onclick="setProvider('https://api.siliconflow.cn/v1', 'Qwen/Qwen2.5-7B-Instruct')">硅基流动 (Qwen-7B)</button>
+          <button class="chip" onclick="setProvider('https://api.siliconflow.cn/v1', 'deepseek-ai/DeepSeek-R1-Distill-Qwen-7B')">硅基流动 (R1-7B)</button>
+          <button class="chip" onclick="setProvider('https://api.deepseek.com/v1', 'deepseek-chat')">DeepSeek 官方</button>
+          <button class="chip" onclick="setProvider('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus')">阿里云百炼</button>
+        </div>
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label>API Key（仅在本地内存使用，绝不写入 Git 仓库）</label>
+        <input type="password" id="evalApiKey" placeholder="粘贴你的 sk-... 密钥" />
+      </div>
+      <div class="field">
+        <label>模型名称（Model ID）</label>
+        <input type="text" id="evalModel" value="Qwen/Qwen2.5-7B-Instruct" />
+      </div>
+      <div class="field">
+        <label>压测题型</label>
+        <select id="evalTask">
+          <option value="taylor_limit">高阶泰勒展开与 0/0 极限</option>
+          <option value="piecewise_smooth">含参分段函数 C^k 光滑反推</option>
+          <option value="ode_ivp">变系数微分方程 y^(n)(0)</option>
+          <option value="integral_deriv">变限积分高阶导数 F^(k)(0)</option>
+          <option value="sequence">分段函数 / 递推数列演化</option>
+          <option value="graph_walk">动态开关图演化</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>难度梯度（逗号分隔，1~100）</label>
+        <input type="text" id="evalLevels" value="1, 4, 8, 12, 16" />
+      </div>
+      <div class="field">
+        <label>每档题数 / Max Tokens 上限</label>
+        <div style="display:flex; gap:8px;">
+          <input type="text" id="evalSamples" value="2" style="width:45%;" title="每档题数" />
+          <input type="text" id="evalMaxTokens" value="1024" style="width:55%;" title="Max Tokens 防烧钱" />
+        </div>
+      </div>
+    </div>
+    <button class="btn btn-primary" id="runEvalBtn" onclick="runApiEval()">开始自动压测并生成崩溃曲线</button>
+    <div id="evalStatus" style="margin-top:12px; font-size:13px; color:var(--muted);"></div>
+    <div id="evalChartBox" style="margin-top:14px;"></div>
+    <div id="evalTableBox"></div>
+    <div class="actions hidden" id="evalExportRow">
+      <button class="btn btn-soft" onclick="downloadSvg()">下载高清 SVG 论文插图</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -381,6 +464,10 @@ function setMode(mode) {
   currentMode = mode;
   document.getElementById("tabHuman").classList.toggle("active", mode === "human");
   document.getElementById("tabAI").classList.toggle("active", mode === "ai");
+  document.getElementById("tabEval").classList.toggle("active", mode === "eval");
+  document.getElementById("generatorCard").classList.toggle("hidden", mode === "eval");
+  document.getElementById("problemCard").classList.toggle("hidden", mode === "eval" || !currentProblem);
+  document.getElementById("evalCard").classList.toggle("hidden", mode !== "eval");
   document.getElementById("humanPanel").classList.toggle("hidden", mode !== "human");
   document.getElementById("aiPanel").classList.toggle("hidden", mode !== "ai");
   document.getElementById("statsBadge").classList.toggle("hidden", mode !== "human");
@@ -388,6 +475,85 @@ function setMode(mode) {
     document.getElementById("levelSlider").value = 8;
     updateLevelLabel();
   }
+}
+
+let lastEvalSvg = "";
+let lastEvalName = "mathstress_curve.svg";
+
+function setProvider(url, model) {
+  document.getElementById("evalBaseUrl").value = url;
+  document.getElementById("evalModel").value = model;
+}
+
+async function runApiEval() {
+  const apiKey = document.getElementById("evalApiKey").value.trim();
+  if (!apiKey) {
+    alert("请先粘贴你的 API Key！");
+    return;
+  }
+  const baseUrl = document.getElementById("evalBaseUrl").value.trim();
+  const model = document.getElementById("evalModel").value.trim();
+  const task = document.getElementById("evalTask").value;
+  const levels = document.getElementById("evalLevels").value
+    .split(/[,，\\s]+/).map(x => parseInt(x, 10)).filter(x => !isNaN(x) && x >= 1 && x <= 100);
+  const samples = Math.max(1, Math.min(20, parseInt(document.getElementById("evalSamples").value, 10) || 2));
+  const maxTokens = Math.max(128, Math.min(8192, parseInt(document.getElementById("evalMaxTokens").value, 10) || 1024));
+
+  const btn = document.getElementById("runEvalBtn");
+  const status = document.getElementById("evalStatus");
+  btn.disabled = true;
+  btn.textContent = "压测运行中（约需 15~60 秒，请稍候）...";
+  status.textContent = "正在向 " + model + " 发送 " + (levels.length * samples) + " 道精确数学题...";
+  document.getElementById("evalChartBox").innerHTML = "";
+  document.getElementById("evalTableBox").innerHTML = "";
+  document.getElementById("evalExportRow").classList.add("hidden");
+
+  try {
+    const res = await fetch("/api/eval", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_url: baseUrl,
+        api_key: apiKey,
+        model: model,
+        task: task,
+        levels: levels,
+        samples_per_level: samples,
+        max_tokens: maxTokens
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      status.textContent = "压测失败：" + (data.error || "未知错误");
+      return;
+    }
+    lastEvalSvg = data.svg || "";
+    lastEvalName = (model.replace(/[^a-zA-Z0-9_-]+/g, "_") + "_" + task + ".svg");
+    status.textContent = "压测完成！原始可复现日志已保存至：" + data.log_path;
+    document.getElementById("evalChartBox").innerHTML = lastEvalSvg;
+
+    let rows = data.levels.map(r =>
+      "<tr><td>Level " + r.level + "</td><td>" + r.correct + "/" + r.samples + " (" + r.accuracy + "%)</td>" +
+      "<td>" + r.avg_elapsed_sec + "s</td><td>" + r.avg_completion_tokens + "</td><td>" + r.errors + "</td></tr>"
+    ).join("");
+    document.getElementById("evalTableBox").innerHTML =
+      '<table class="eval-table"><thead><tr><th>难度</th><th>准确率</th><th>平均耗时</th><th>平均输出 Token</th><th>报错数</th></tr></thead><tbody>' + rows + '</tbody></table>';
+    document.getElementById("evalExportRow").classList.remove("hidden");
+  } catch (e) {
+    status.textContent = "请求异常：" + e;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "开始自动压测并生成崩溃曲线";
+  }
+}
+
+function downloadSvg() {
+  if (!lastEvalSvg) return;
+  const blob = new Blob([lastEvalSvg], { type: "image/svg+xml;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = lastEvalName;
+  a.click();
 }
 
 async function generateProblem() {
@@ -483,24 +649,43 @@ class MathStressHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path != "/api/generate":
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
-        task = body.get("task", "sequence")
-        level = max(1, min(100, int(body.get("level", 1))))
-        skin = body.get("skin", "math")
-        seed = body.get("seed")
-        if seed is None:
-            seed = random.randint(1, 100000)
 
-        gen = GENERATORS.get(task)
-        if gen is None:
-            self._send_json({"error": f"Unknown task: {task}"}, HTTPStatus.BAD_REQUEST)
+        if parsed.path == "/api/generate":
+            task = body.get("task", "sequence")
+            level = max(1, min(100, int(body.get("level", 1))))
+            skin = body.get("skin", "math")
+            seed = body.get("seed")
+            if seed is None:
+                seed = random.randint(1, 100000)
+
+            gen = GENERATORS.get(task)
+            if gen is None:
+                self._send_json({"error": f"Unknown task: {task}"}, HTTPStatus.BAD_REQUEST)
+                return
+            problem = gen.generate(DifficultyConfig(level=level, seed=seed, skin=skin))
+            self._send_json(problem.to_dict())
             return
-        problem = gen.generate(DifficultyConfig(level=level, seed=seed, skin=skin))
-        self._send_json(problem.to_dict())
+
+        if parsed.path == "/api/eval":
+            try:
+                cfg = EvalConfig(
+                    base_url=body["base_url"],
+                    api_key=body["api_key"],
+                    model=body["model"],
+                    task=body.get("task", "taylor_limit"),
+                    levels=[max(1, min(100, int(x))) for x in body.get("levels", [1, 4, 8])],
+                    samples_per_level=max(1, min(20, int(body.get("samples_per_level", 2)))),
+                    max_tokens=max(128, min(8192, int(body.get("max_tokens", 1024)))),
+                )
+                summary = run_evaluation(cfg)
+                self._send_json(summary)
+            except Exception as e:
+                self._send_json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND)
 
 
 def launch_web_app(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
