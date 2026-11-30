@@ -14,6 +14,11 @@ from mathstress import (
     TaylorLimitGenerator,
 )
 from mathstress.adaptive import run_adaptive_probe
+from mathstress.analysis import (
+    benchmark_probing_strategies,
+    classify_failure,
+    fit_token_scaling_law,
+)
 from mathstress.evaluator import extract_final_answer, render_multi_model_svg, render_svg_chart
 from mathstress.generators.calculus import TruncatedSeries
 
@@ -319,6 +324,197 @@ class TestEvaluatorUtilities(unittest.TestCase):
         self.assertEqual(tested, [1, 3, 8, 13, 21, 34, 55, 89])
         self.assertEqual(res["last_100_level"], 13)
         self.assertEqual(res["collapse_level"], 21)
+
+    def test_isomorphic_graph_walk_same_answer_across_skins(self) -> None:
+        gen = DynamicGraphGenerator()
+        for lvl in (2, 5, 10, 15):
+            pm = gen.generate(DifficultyConfig(level=lvl, seed=5000 + lvl, skin="math"))
+            ps = gen.generate(DifficultyConfig(level=lvl, seed=5000 + lvl, skin="story"))
+            self.assertEqual(pm.answer, ps.answer)
+            self.assertNotEqual(pm.prompt, ps.prompt)
+
+    def test_probing_cost_savings_and_failure_taxonomy(self) -> None:
+        stats = benchmark_probing_strategies(token_exponent=1.1, max_fine_span=8)
+        ov = stats["regimes"]["overall (L* in 2..85)"]
+        sm = stats["regimes"]["small_models (L* in 2..12)"]
+        # Zero localization error + substantial savings over linear grid & small-model binary search
+        self.assertEqual(ov["mathstress_adaptive"]["mean_abs_error"], 0.0)
+        self.assertGreater(ov["mathstress_savings_vs_linear_pct"], 50.0)
+        self.assertGreater(sm["mathstress_savings_vs_binary_pct"], 50.0)
+
+        # Failure taxonomy checks
+        self.assertEqual(classify_failure({"correct": True, "error": None}), "correct")
+        self.assertEqual(classify_failure({"correct": False, "error": "The read operation timed out"}), "timeout")
+        self.assertEqual(
+            classify_failure({"correct": False, "error": None, "completion_tokens": 2048, "predicted": "5", "ground_truth": "3"}),
+            "token_truncation",
+        )
+        self.assertEqual(
+            classify_failure({"correct": False, "error": None, "completion_tokens": 300, "predicted": "-5/3", "ground_truth": "5/3"}),
+            "sign_flip_error",
+        )
+        self.assertEqual(
+            classify_failure({"correct": False, "error": None, "completion_tokens": 300, "predicted": "7/3", "ground_truth": "5/3"}),
+            "math_error",
+        )
+
+        # Power law fit sanity check: T(L) = 100 * L^1.5 -> alpha ~ 1.5, r2 ~ 1.0
+        synth = [{"level": lv, "error": None, "completion_tokens": int(100 * (lv**1.5))} for lv in (1, 2, 4, 8, 16)]
+        fit = fit_token_scaling_law(synth)
+        self.assertAlmostEqual(fit["alpha"], 1.5, places=1)
+        self.assertGreater(fit["r2"], 0.99)
+
+    def test_plateau_midpoint_verification_catches_hidden_dip(self) -> None:
+        # Model gets 100% at Fibonacci nodes 1..55 and 89, EXCEPT has a hidden local dip (40%) at L70..L74!
+        def hidden_dip_mock(lvl: int, seed: int, prob) -> dict:
+            if 70 <= lvl <= 74:
+                ok = (seed % 5) < 2  # 40% local dip inside [55, 89]
+            elif lvl <= 92:
+                ok = True
+            else:
+                ok = False
+            return {
+                "model": "mock/HiddenDip",
+                "task": "taylor_limit",
+                "problem_id": prob.problem_id,
+                "level": lvl,
+                "seed": seed,
+                "ground_truth": prob.answer,
+                "predicted": prob.answer if ok else "0",
+                "correct": ok,
+                "elapsed_sec": 0.1,
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "error": None,
+            }
+
+        res = run_adaptive_probe(
+            model="mock/HiddenDip",
+            task="taylor_limit",
+            base_url="http://mock",
+            api_key="mock",
+            samples_per_level=5,
+            max_fine_span=8,
+            max_plateau_gap=12,
+            eval_fn=hidden_dip_mock,
+            verbose=False,
+        )
+        tested = {d["level"]: d["accuracy"] for d in res["levels"]}
+        # Stage 4 must probe midpoint L72 between L55(100%) and L89(100%) and catch the 40% dip!
+        self.assertIn(72, tested)
+        self.assertEqual(tested[72], 40.0)
+        self.assertTrue(any(d["level"] == 72 for d in res["plateau_dips_found"]))
+        # Active curve must have no remaining gap > 12 before collapse
+        active_lvls = sorted(lv for lv, acc in tested.items() if acc > 0.0)
+        max_gap = max(active_lvls[i + 1] - active_lvls[i] for i in range(len(active_lvls) - 1))
+        self.assertLessEqual(max_gap, 12)
+
+    def test_reuse_timeouts_skips_reprobing_timeout_wall(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_p = os.path.join(tmp, "cache.jsonl")
+            # Pre-seed L1 = 100% valid, L2 = 5/5 genuine timeouts, L3 = transient SSL error
+            with open(cache_p, "w", encoding="utf-8") as f:
+                for i in range(5):
+                    f.write(
+                        f'{{"model":"mock/TO","task":"taylor_limit","problem_id":"p","level":1,'
+                        f'"seed":{2100 + i},"ground_truth":"1","predicted":"1","correct":true,'
+                        f'"elapsed_sec":1.0,"prompt_tokens":10,"completion_tokens":20,"error":null}}\n'
+                    )
+                    f.write(
+                        f'{{"model":"mock/TO","task":"taylor_limit","problem_id":"p","level":2,'
+                        f'"seed":{2200 + i},"ground_truth":"1","predicted":"","correct":false,'
+                        f'"elapsed_sec":150.0,"prompt_tokens":0,"completion_tokens":0,"error":"The read operation timed out"}}\n'
+                    )
+                    f.write(
+                        f'{{"model":"mock/TO","task":"taylor_limit","problem_id":"p","level":3,'
+                        f'"seed":{2300 + i},"ground_truth":"1","predicted":"","correct":false,'
+                        f'"elapsed_sec":2.0,"prompt_tokens":0,"completion_tokens":0,"error":"SSL EOF"}}\n'
+                    )
+
+            called_levels: list[int] = []
+
+            def spy_eval(lvl: int, seed: int, prob) -> dict:
+                called_levels.append(lvl)
+                return {
+                    "model": "mock/TO",
+                    "task": "taylor_limit",
+                    "problem_id": prob.problem_id,
+                    "level": lvl,
+                    "seed": seed,
+                    "ground_truth": prob.answer,
+                    "predicted": "0",
+                    "correct": False,
+                    "elapsed_sec": 0.1,
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "error": None,
+                }
+
+            run_adaptive_probe(
+                model="mock/TO",
+                task="taylor_limit",
+                base_url="http://mock",
+                api_key="mock",
+                samples_per_level=5,
+                base_seed=2000,
+                reuse_timeouts=True,
+                cache_path=cache_p,
+                eval_fn=spy_eval,
+                verbose=False,
+            )
+            # L1 (valid) and L2 (cached timeout wall) must NOT be re-probed; L3 (SSL error) MUST be retried!
+            self.assertNotIn(1, called_levels)
+            self.assertNotIn(2, called_levels)
+            self.assertIn(3, called_levels)
+
+    def test_http_500_aborts_instead_of_fake_zero(self) -> None:
+        def outage_eval(lvl: int, seed: int, prob) -> dict:
+            if lvl == 1:
+                return {
+                    "model": "mock/Outage",
+                    "task": "taylor_limit",
+                    "problem_id": prob.problem_id,
+                    "level": lvl,
+                    "seed": seed,
+                    "ground_truth": prob.answer,
+                    "predicted": prob.answer,
+                    "correct": True,
+                    "elapsed_sec": 0.5,
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "error": None,
+                }
+            return {
+                "model": "mock/Outage",
+                "task": "taylor_limit",
+                "problem_id": prob.problem_id,
+                "level": lvl,
+                "seed": seed,
+                "ground_truth": prob.answer,
+                "predicted": "",
+                "correct": False,
+                "elapsed_sec": 0.5,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "error": "HTTP 500: Request failed: Unknown error.",
+            }
+
+        res = run_adaptive_probe(
+            model="mock/Outage",
+            task="taylor_limit",
+            base_url="http://mock",
+            api_key="mock",
+            samples_per_level=5,
+            eval_fn=outage_eval,
+            verbose=False,
+        )
+        # Must abort immediately at L2 instead of continuing Stage 3 with fake 0% collapses!
+        self.assertTrue(res["fatal_aborted"])
+        self.assertIn("HTTP 500", res["fatal_error"] or "")
+        self.assertEqual([d["level"] for d in res["levels"]], [1, 2])
 
 
 if __name__ == "__main__":

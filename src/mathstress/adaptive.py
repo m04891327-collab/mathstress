@@ -17,7 +17,16 @@ from mathstress.evaluator import (
 )
 
 FIBONACCI_LEVELS: tuple[int, ...] = (1, 2, 3, 5, 8, 13, 21, 34, 55, 89)
-_FATAL_HTTP_CODES = ("HTTP 401", "HTTP 402", "HTTP 403", "HTTP 404")
+_FATAL_HTTP_CODES = (
+    "HTTP 401",
+    "HTTP 402",
+    "HTTP 403",
+    "HTTP 404",
+    "HTTP 500",
+    "HTTP 502",
+    "HTTP 503",
+    "HTTP 504",
+)
 
 
 def _is_fatal_error(err: str | None) -> bool:
@@ -103,15 +112,17 @@ def run_adaptive_probe(
     timeout: int = 150,
     max_workers: int = 3,
     max_fine_span: int = 8,
+    max_plateau_gap: int | None = None,
     coarse_only: bool = False,
     speculative_waves: bool = True,
+    reuse_timeouts: bool = False,
     extra_body: dict[str, Any] | None = None,
     cache_path: str | None = None,
     extra_cache_paths: list[str] | None = None,
     eval_fn: Callable[[int, int, Any], dict[str, Any]] | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Run Adaptive Fibonacci + Binary-Narrowing + Dense Probing on a (model, task).
+    """Run Adaptive Fibonacci + Binary-Narrowing + Dense + Plateau-Verification Probing.
 
     Algorithm:
       1. Coarse Sweep along Fibonacci levels (1, 2, 3, 5, 8, 13, 21, 34, 55, 89).
@@ -121,19 +132,30 @@ def run_adaptive_probe(
          up to 70% API calls on frontier models.
       3. Dense Fine Sweep: scan every integer level inside the tightened phase-transition
          window (reusing cached results) until TWO consecutive 0% levels occur.
+      4. Plateau Midpoint Verification (optional, enabled when `max_plateau_gap` is set):
+         checks any wide gap (> `max_plateau_gap`) along the active (non-zero) curve so
+         hidden local dips between distant Fibonacci nodes (e.g. L55 -> L89) are caught
+         and locally zoomed in on.
     """
     if task not in EVAL_GENERATORS:
         raise ValueError(f"Unknown task: {task}")
     gen = EVAL_GENERATORS[task]
     skin = gen.supported_skins[0]
 
+    cache_loader = _load_summary_cache if reuse_timeouts else _load_valid_cache
     cache_lock = threading.Lock()
     cache: dict[tuple[str, str, int, int], dict[str, Any]] = {}
     for extra in extra_cache_paths or []:
-        cache.update(_load_valid_cache(extra))
+        for k, rec in cache_loader(extra).items():
+            if k in cache and cache[k].get("error") is None and rec.get("error") is not None:
+                continue
+            cache[k] = rec
     if cache_path:
         os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
-        cache.update(_load_valid_cache(cache_path))
+        for k, rec in cache_loader(cache_path).items():
+            if k in cache and cache[k].get("error") is None and rec.get("error") is not None:
+                continue
+            cache[k] = rec
 
     level_results: dict[int, dict[str, Any]] = {}
     fatal_aborted = False
@@ -343,6 +365,62 @@ def run_adaptive_probe(
                     if res["accuracy"] == 100.0:
                         last_100 = max(last_100 or 0, lvl)
 
+    # --- Stage 4: Plateau Midpoint Verification (Anti-Dip Guard) ---
+    plateau_dips_found: list[dict[str, Any]] = []
+    if (
+        not coarse_only
+        and not fatal_aborted
+        and max_plateau_gap is not None
+        and max_plateau_gap >= 2
+    ):
+        dip_target_gap = max(2, min(max_plateau_gap, max(2, max_fine_span // 2)))
+        if verbose:
+            print(
+                f">>> [4/4 Plateau Midpoint Verification] {model} on {task} "
+                f"(max_plateau_gap={max_plateau_gap}, dip_zoom_gap={dip_target_gap})",
+                flush=True,
+            )
+        while not fatal_aborted:
+            sorted_lvls = sorted(level_results.keys())
+            candidate: tuple[int, int, bool] | None = None
+            for idx in range(len(sorted_lvls) - 1):
+                a, b = sorted_lvls[idx], sorted_lvls[idx + 1]
+                acc_a = level_results[a]["accuracy"]
+                acc_b = level_results[b]["accuracy"]
+                # Skip dead tails where both endpoints are already 0%
+                if acc_a == 0.0 and acc_b == 0.0:
+                    continue
+                is_transition_gap = (0.0 < acc_a < 100.0) or (0.0 < acc_b < 100.0) or (
+                    acc_a == 100.0 and acc_b == 0.0
+                )
+                threshold = dip_target_gap if is_transition_gap else max_plateau_gap
+                if b - a > threshold:
+                    candidate = (a, b, is_transition_gap)
+                    break
+            if candidate is None:
+                break
+            a, b, _ = candidate
+            mid = (a + b) // 2
+            if mid <= a or mid >= b or mid in level_results:
+                break
+            res = _eval_level(mid)
+            if fatal_aborted:
+                break
+            if res["accuracy"] < 100.0 and level_results[a]["accuracy"] == 100.0 and level_results[b]["accuracy"] == 100.0:
+                plateau_dips_found.append(
+                    {
+                        "level": mid,
+                        "accuracy": res["accuracy"],
+                        "bracket": [a, b],
+                    }
+                )
+                if verbose:
+                    print(
+                        f"  [DIP CAUGHT] {model.split('/')[-1]} | {task}: "
+                        f"L{mid}={res['accuracy']:.1f}% inside 100% bracket [L{a}, L{b}] — zooming in!",
+                        flush=True,
+                    )
+
     ordered = [level_results[lv] for lv in sorted(level_results.keys())]
     return {
         "model": model,
@@ -350,6 +428,7 @@ def run_adaptive_probe(
         "levels": ordered,
         "last_100_level": last_100,
         "collapse_level": next((d["level"] for d in ordered if d["accuracy"] == 0.0), None),
+        "plateau_dips_found": plateau_dips_found,
         "fatal_aborted": fatal_aborted,
         "fatal_error": fatal_error,
     }
@@ -397,7 +476,9 @@ def run_parallel_models_adaptive(
     model_concurrency: int = 3,
     per_model_workers: int = 2,
     max_fine_span: int = 8,
+    max_plateau_gap: int | None = None,
     coarse_only: bool = False,
+    reuse_timeouts: bool = False,
     save_dir: str = "eval_results",
     verbose: bool = True,
 ) -> list[dict[str, Any]]:
@@ -430,7 +511,9 @@ def run_parallel_models_adaptive(
             timeout=timeout,
             max_workers=per_model_workers,
             max_fine_span=max_fine_span,
+            max_plateau_gap=max_plateau_gap,
             coarse_only=coarse_only,
+            reuse_timeouts=reuse_timeouts,
             extra_body=extra_body,
             cache_path=cache_file,
             extra_cache_paths=[legacy_cache],

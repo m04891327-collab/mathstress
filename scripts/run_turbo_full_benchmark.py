@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from mathstress.adaptive import _is_timeout_error, _load_summary_cache, run_parallel_models_adaptive
 from mathstress.evaluator import load_dotenv, render_multi_model_svg
 
-TASKS = ["taylor_limit", "piecewise_smooth"]
+TASKS = ["taylor_limit", "piecewise_smooth", "ode_ivp"]
 
 MODEL_GROUPS: dict[str, list[tuple]] = {
     "ds_fix": [
@@ -83,6 +83,7 @@ MODEL_GROUPS: dict[str, list[tuple]] = {
 MODEL_META: dict[str, dict[str, str]] = {
     "Qwen/Qwen2.5-7B-Instruct": {"short": "Qwen2.5-7B", "tier": "small", "tier_label": "≤10B", "mode": "non_thinking", "color": "#94a3b8"},
     "THUDM/GLM-4-9B-0414": {"short": "GLM-4-9B", "tier": "small", "tier_label": "≤10B", "mode": "non_thinking", "color": "#64748b"},
+    "THUDM/GLM-Z1-9B-0414": {"short": "GLM-Z1-9B (思考)", "tier": "small", "tier_label": "≤10B", "mode": "thinking", "color": "#fbbf24"},
     "Qwen/Qwen3-8B": {"short": "Qwen3-8B", "tier": "small", "tier_label": "≤10B", "mode": "non_thinking", "color": "#06b6d4"},
     "Qwen/Qwen3.5-4B": {"short": "Qwen3.5-4B", "tier": "small", "tier_label": "≤10B", "mode": "non_thinking", "color": "#10b981"},
     "Qwen/Qwen3.5-9B": {"short": "Qwen3.5-9B", "tier": "small", "tier_label": "≤10B", "mode": "non_thinking", "color": "#14b8a6"},
@@ -556,6 +557,10 @@ const TASK_INFO = {{
   piecewise_smooth: {{
     title: "板块 2：含参分段函数 C^k 光滑性逆向反推 (piecewise_smooth)",
     subtitle: "测试多拼接点连续高阶可微条件下的链式待定系数反推能力"
+  }},
+  ode_ivp: {{
+    title: "板块 3：变系数常微分方程高阶导数 y^(n)(0) (ode_ivp)",
+    subtitle: "测试莱布尼茨高阶求导递推与大整数精确符号演化能力（Level 100 直达 102 阶导数）"
   }}
 }};
 
@@ -777,6 +782,21 @@ init();
     print(f"Interactive HTML Dashboard generated: {root_html}", flush=True)
 
 
+def resolve_gateway(provider: str) -> tuple[str, str]:
+    load_dotenv(".env")
+    if provider == "tokenplus":
+        api_key = os.environ.get("TOKENPLUS_API_KEY", "").strip()
+        base_url = os.environ.get("TOKENPLUS_BASE_URL", "https://api.tokenplus.cn/v1").strip()
+        if not api_key:
+            raise RuntimeError("TOKENPLUS_API_KEY is missing in .env")
+        return base_url, api_key
+    api_key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
+    base_url = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").strip()
+    if not api_key:
+        raise RuntimeError("SILICONFLOW_API_KEY is missing in .env")
+    return base_url, api_key
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MathStress Turbo Multi-Tier Benchmark Runner")
     parser.add_argument(
@@ -785,10 +805,14 @@ def main() -> None:
             "ds_fix", "tier1_fast", "tier2_fast",
             "finale_regular", "finale_xl_fib",
             "tier1_small", "tier2_mid", "tier3_large", "tier4_xl",
-            "all", "summarize",
+            "all", "summarize", "custom",
         ],
         required=True,
     )
+    parser.add_argument("--provider", choices=["siliconflow", "tokenplus"], default="siliconflow")
+    parser.add_argument("--models", nargs="+", default=None, help="Custom model IDs when --group custom")
+    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--reasoning-effort", choices=["low", "medium", "high"], default=None)
     parser.add_argument("--tasks", nargs="+", default=TASKS, choices=TASKS)
     parser.add_argument("--model-concurrency", type=int, default=4)
     parser.add_argument("--per-model-workers", type=int, default=5)
@@ -800,11 +824,13 @@ def main() -> None:
         build_global_summary()
         return
 
-    load_dotenv(".env")
-    api_key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
-    base_url = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").strip()
-    if not api_key:
-        raise RuntimeError("SILICONFLOW_API_KEY is missing in .env")
+    base_url, api_key = resolve_gateway(args.provider)
+
+    if args.group == "custom":
+        if not args.models:
+            raise RuntimeError("--group custom requires --models <id1> <id2> ...")
+        eb = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
+        MODEL_GROUPS["custom"] = [(m, args.max_tokens, eb) for m in args.models]
 
     groups_to_run = (
         ["ds_fix", "tier1_small", "tier2_mid", "tier3_large", "tier4_xl"]
