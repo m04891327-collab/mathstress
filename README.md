@@ -57,6 +57,7 @@ python -m unittest discover -s tests -v
 - [x] `v0.3.0`: Concurrent OpenAI-compatible evaluation engine, Adaptive Fibonacci + Binary-Narrowing probing, SVG/HTML dashboard generator, GitHub Actions CI.
 - [x] `v0.4.0`: 5×-faster speculative Fibonacci wave batching (`--coarse-only`), dynamic level-scaled timeouts, balance-exhaustion auto-stop, interactive log-scale HTML dashboard (`1,111` cached evaluations across 21 models).
 - [x] `v0.5.0`: 3-track Calculus (`taylor_limit` 22 models, `piecewise_smooth` 21 models, `ode_ivp` 12 models — `2,705` deduplicated evaluations) + 7-model `graph_walk` isomorphic skinning study (`280` evaluations) + same-base 9B thinking ablation (`GLM-4-9B` vs `GLM-Z1-9B`) + Stage-4 Plateau Midpoint Verification + `mathstress.analysis` methodology & failure-mode anatomy + JOSS `paper/paper.md` draft.
+- [x] `v0.6.0`: Real generation-budget (`thinking_budget`) × 3-way prompt (`neutral` / `naive_hint` / `shortcut_hint`) × 1-digit exponent-boundary paired study (`BoundaryShortcutGenerator`, `1,152` evaluations across 2 families & 2 independent identity mechanisms) + 4D `InsightTripletGenerator` + ODE output-format burden ablation (`expanded` vs `factored_expr` safe AST grader, `100` evaluations) + multi-turn context pollution study (`192` evaluations) + `reasoning_tokens`/`finish_reason` telemetry + publication-grade Chinese HTML dossiers (`4,519` total evaluations).
 
 ## Citation
 

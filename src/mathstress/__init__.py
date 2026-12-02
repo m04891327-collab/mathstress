@@ -2,7 +2,9 @@
 
 from mathstress.core import DifficultyConfig, Problem, ProblemGenerator
 from mathstress.generators import (
+    BoundaryShortcutGenerator,
     DynamicGraphGenerator,
+    InsightTripletGenerator,
     IntegralDerivativeGenerator,
     OdeDerivativeGenerator,
     PiecewiseSequenceGenerator,
@@ -20,5 +22,7 @@ __all__ = [
     "PiecewiseSmoothGenerator",
     "OdeDerivativeGenerator",
     "IntegralDerivativeGenerator",
+    "InsightTripletGenerator",
+    "BoundaryShortcutGenerator",
 ]
-__version__ = "0.5.0"
+__version__ = "0.6.0"

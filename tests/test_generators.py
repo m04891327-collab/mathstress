@@ -5,8 +5,10 @@ import unittest
 from fractions import Fraction
 
 from mathstress import (
+    BoundaryShortcutGenerator,
     DifficultyConfig,
     DynamicGraphGenerator,
+    InsightTripletGenerator,
     IntegralDerivativeGenerator,
     OdeDerivativeGenerator,
     PiecewiseSequenceGenerator,
@@ -515,6 +517,90 @@ class TestEvaluatorUtilities(unittest.TestCase):
         self.assertTrue(res["fatal_aborted"])
         self.assertIn("HTTP 500", res["fatal_error"] or "")
         self.assertEqual([d["level"] for d in res["levels"]], [1, 2])
+
+    def test_insight_triplet_exact_algebraic_verification(self) -> None:
+        # Cross-verify all 3 patterns (seeds 7000, 7001, 7002) via TruncatedSeries!
+        gen = InsightTripletGenerator()
+        for seed in (7000, 7001, 7002):
+            p_b = gen.generate(DifficultyConfig(level=6, seed=seed, skin="brute_force"))
+            p_i = gen.generate(DifficultyConfig(level=6, seed=seed, skin="hidden_insight"))
+            p_t = gen.generate(DifficultyConfig(level=6, seed=seed, skin="deceptive_trap"))
+
+            k = p_i.metadata["order"]
+            self.assertEqual(k % 2, 0)
+            self.assertEqual(p_b.metadata["order"], k)
+            self.assertEqual(p_t.metadata["order"], k)
+            # Insight answer is non-zero anchor; Trap answer strictly differs from Insight anchor!
+            self.assertNotEqual(Fraction(p_i.answer), Fraction(0))
+            self.assertNotEqual(Fraction(p_t.answer), Fraction(p_i.answer))
+            self.assertNotEqual(Fraction(p_b.answer), Fraction(p_i.answer))
+
+        # Explicit TruncatedSeries verification of Pattern 2's single-sign-flip trap!
+        # ln(1+bx) + ln(1-bx) at k=8 with b=2: coeff must equal -2 * 2^8 / 8 = -64
+        s_plus = TruncatedSeries.log1p(8).compose(TruncatedSeries.x(8, Fraction(2)))
+        s_minus = TruncatedSeries.log1p(8).compose(TruncatedSeries.x(8, Fraction(-2)))
+        self.assertEqual((s_plus + s_minus).coeffs[8], Fraction(-2 * (2**8), 8))
+        self.assertEqual((s_plus - s_minus).coeffs[8], Fraction(0))
+
+    def test_boundary_shortcut_independent_series_verification(self) -> None:
+        # Independently verify BOTH trig_boundary and exp_cos_boundary via TruncatedSeries!
+        gen = BoundaryShortcutGenerator()
+        for lvl in (1, 6, 12):  # k = 6, 10, 14
+            for seed in (9000, 9001, 9002):
+                for mech_prefix in ("trig", "exp_cos"):
+                    pv = gen.generate(DifficultyConfig(level=lvl, seed=seed, skin=f"{mech_prefix}_valid"), prompt_mode="shortcut_hint")
+                    pi = gen.generate(DifficultyConfig(level=lvl, seed=seed, skin=f"{mech_prefix}_invalid"), prompt_mode="shortcut_hint")
+                    k = pv.metadata["order"]
+                    a = Fraction(pv.metadata["a"])
+                    d = Fraction(pv.metadata["d"])
+                    anchor = Fraction(pv.metadata["anchor"])
+
+                    # 1-digit exponent shift: r_valid == k, r_invalid == k - 1
+                    self.assertEqual(pv.metadata["perturb_exp"], k)
+                    self.assertEqual(pi.metadata["perturb_exp"], k - 1)
+                    self.assertEqual(pv.metadata["blind_shortcut_answer"], str(anchor))
+                    self.assertEqual(pi.metadata["blind_shortcut_answer"], str(anchor))
+                    self.assertNotEqual(Fraction(pi.answer), anchor)
+
+                    # Build exact TruncatedSeries up to order k and cross-check independently!
+                    for prob, r in ((pv, k), (pi, k - 1)):
+                        u = TruncatedSeries.x(k, a)
+                        eps_coeffs = [Fraction(0)] * (k + 1)
+                        eps_coeffs[r] = d
+                        u_pert = u + TruncatedSeries(eps_coeffs, k)
+                        if mech_prefix == "trig":
+                            s1 = TruncatedSeries.sin(k).compose(u)
+                            c2 = TruncatedSeries.cos(k).compose(u_pert)
+                            f_ser = (s1 * s1) + (c2 * c2)
+                        else:
+                            # e^(cos(u)) * e^(-cos(u_pert)) == e^(cos(u) - cos(u_pert))
+                            cos_diff = TruncatedSeries.cos(k).compose(u) - TruncatedSeries.cos(k).compose(u_pert)
+                            f_ser = TruncatedSeries.exp(k).compose(cos_diff)
+                        exact_k_coeff = f_ser.coeffs[k] + anchor
+                        self.assertEqual(exact_k_coeff, Fraction(prob.answer))
+
+        # Check all 3 prompt modes produce distinct prompts
+        p_neu = gen.generate(DifficultyConfig(level=12, seed=9000, skin="trig_invalid"), prompt_mode="neutral")
+        p_nai = gen.generate(DifficultyConfig(level=12, seed=9000, skin="trig_invalid"), prompt_mode="naive_hint")
+        p_ver = gen.generate(DifficultyConfig(level=12, seed=9000, skin="trig_invalid"), prompt_mode="shortcut_hint")
+        self.assertEqual(len({p_neu.prompt, p_nai.prompt, p_ver.prompt}), 3)
+        self.assertIn("直接", p_nai.prompt)
+        self.assertIn("严格检查", p_ver.prompt)
+
+    def test_ode_factored_expression_safe_evaluator(self) -> None:
+        import os
+        import sys
+        scripts_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from run_ode_format_ablation import safe_eval_exact_int_expr
+
+        self.assertEqual(safe_eval_exact_int_expr("-3 * 2^5 * 6!"), -3 * 32 * math.factorial(6))
+        self.assertEqual(safe_eval_exact_int_expr("(-1)^3 * (5)! + 10"), -120 + 10)
+        self.assertEqual(safe_eval_exact_int_expr("10! / 5!"), math.factorial(10) // math.factorial(5))
+        # Reject unsafe code injection or huge exponents
+        self.assertIsNone(safe_eval_exact_int_expr("__import__('os').system('echo hi')"))
+        self.assertIsNone(safe_eval_exact_int_expr("2^99999"))
 
 
 if __name__ == "__main__":

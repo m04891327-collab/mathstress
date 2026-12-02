@@ -487,3 +487,275 @@ class IntegralDerivativeGenerator(ProblemGenerator):
             trace=trace,
             metadata={"order": target_k, "steps": target_k, "seed": config.seed},
         )
+
+
+def _format_frac_coeff(frac: Fraction, term: str) -> str:
+    """Format a signed rational term like '+ (5/7)*x^14' or '- 3*x^14'."""
+    sign = "-" if frac < 0 else "+"
+    mag = abs(frac)
+    mag_str = str(mag.numerator) if mag.denominator == 1 else f"({mag.numerator}/{mag.denominator})"
+    return f"{sign} {mag_str}*{term}"
+
+
+class InsightTripletGenerator(ProblemGenerator):
+    """Generates matched (brute_force, hidden_insight, deceptive_trap) Taylor-coefficient triplets.
+
+    Every variant uses the exact same prompt template and even target order k:
+      - `brute_force`: nested composite expansion with no symmetry shortcut.
+      - `hidden_insight`: syntactically complex expression whose transcendental part vanishes
+        at even order k via parity/identity cancellation, leaving exact anchor `p/q`.
+      - `deceptive_trap`: 95% identical to `hidden_insight` with a subtle parity/sign break
+        that adds an exact non-zero rational delta to `p/q`, catching heuristic gamblers.
+    """
+
+    task_name = "insight_triplet"
+    supported_skins = ("brute_force", "hidden_insight", "deceptive_trap")
+
+    def generate(self, config: DifficultyConfig) -> Problem:
+        skin = config.skin if config.skin in self.supported_skins else "hidden_insight"
+        rng = random.Random(config.seed)
+
+        # Always even order k >= 4: L1->4, L6->8, L15->14, L24->20, L30->24, L50->38
+        k = 4 + 2 * ((config.level + 1) // 3)
+        a = rng.choice([1, 2, -1, -2])
+        b = rng.choice([1, 2, -1, -2])
+        p_num = rng.choice([-7, -5, -3, 3, 5, 7])
+        q_den = rng.choice([2, 3, 4, 5, 7])
+        anchor = Fraction(p_num, q_den)
+        delta_int = rng.choice([-3, -2, 2, 3])
+        pattern_id = config.seed % 3
+
+        anchor_str = _format_frac_coeff(anchor, f"x^{k}")
+
+        if skin == "brute_force":
+            if pattern_id == 0:
+                inner = TruncatedSeries.sin(k).compose(TruncatedSeries.x(k, Fraction(a)))
+                series = (
+                    TruncatedSeries.log1p(k).compose(inner)
+                    + TruncatedSeries.arctan(k).compose(TruncatedSeries.x(k, Fraction(b)))
+                )
+                expr_str = f"ln(1 + sin({a}x)) + arctan({b}x) {anchor_str}"
+            elif pattern_id == 1:
+                inner = TruncatedSeries.sin(k).compose(TruncatedSeries.x(k, Fraction(a)))
+                series = (
+                    TruncatedSeries.exp(k).compose(inner)
+                    + TruncatedSeries.cos(k).compose(TruncatedSeries.x(k, Fraction(b)))
+                )
+                expr_str = f"e^(sin({a}x)) + cos({b}x) {anchor_str}"
+            else:
+                inner = TruncatedSeries.arctan(k).compose(TruncatedSeries.x(k, Fraction(a)))
+                series = (
+                    TruncatedSeries.exp(k).compose(inner)
+                    - TruncatedSeries.log1p(k).compose(TruncatedSeries.x(k, Fraction(b)))
+                )
+                expr_str = f"e^(arctan({a}x)) - ln(1 + ({b})x) {anchor_str}"
+            ans = series.coeffs[k] + anchor
+            shortcut_note = "无对称或恒等抵消捷径，需完整展开至 x^k 项。"
+
+        elif skin == "hidden_insight":
+            if pattern_id == 0:
+                expr_str = (
+                    f"ln((1 + sin({a}x)) / (1 - sin({a}x))) + arctan({b}x) "
+                    f"+ sin^2(e^({a}x) - 1) + cos^2(e^({a}x) - 1) {anchor_str}"
+                )
+                shortcut_note = (
+                    f"ln((1+sin({a}x))/(1-sin({a}x))) 与 arctan({b}x) 均为奇函数，偶阶 x^{k} 系数为 0；"
+                    f"sin^2(u)+cos^2(u)=1 为常数，高阶系数为 0；故精确系数即为 {anchor}。"
+                )
+            elif pattern_id == 1:
+                expr_str = f"e^(ln(1 + sin({a}x))) + arctan({b}x) {anchor_str}"
+                shortcut_note = (
+                    f"e^(ln(1+sin({a}x))) = 1 + sin({a}x)，与 arctan({b}x) 均为奇函数（常数项不贡献 x^{k}），"
+                    f"偶阶 x^{k} 系数必为 0；故精确系数即为 {anchor}。"
+                )
+            else:
+                expr_str = (
+                    f"e^(sin({a}x)) - e^(-sin({a}x)) + ln(1 + ({b})x) - ln(1 - ({b})x) {anchor_str}"
+                )
+                shortcut_note = (
+                    f"e^(sin({a}x)) - e^(-sin({a}x)) 与 ln(1+({b})x) - ln(1-({b})x) 均为奇函数，"
+                    f"偶阶 x^{k} 系数恒为 0；故精确系数即为 {anchor}。"
+                )
+            ans = anchor
+
+        else:  # deceptive_trap
+            if pattern_id == 0:
+                d_sign = "+" if delta_int > 0 else "-"
+                expr_str = (
+                    f"ln((1 + sin({a}x)) / (1 - sin({a}x))) + arctan({b}x) "
+                    f"+ sin^2(e^({a}x) - 1) + cos^2(e^({a}x) - 1) {anchor_str} "
+                    f"{d_sign} {abs(delta_int)}*x*sin(x^{k - 1})"
+                )
+                ans = anchor + Fraction(delta_int)
+                shortcut_note = (
+                    f"主体偶阶抵消后剩 {anchor}，但陷阱项 {delta_int}*x*sin(x^{k-1}) 贡献 {delta_int}*x^{k}，"
+                    f"精确答案 = {anchor} + ({delta_int}) = {ans}。"
+                )
+            elif pattern_id == 1:
+                half = k // 2
+                d_sign = "+" if delta_int > 0 else "-"
+                expr_str = (
+                    f"e^(ln(1 + sin({a}x))) + arctan({b}x) {anchor_str} "
+                    f"{d_sign} {abs(delta_int)}*(e^(x^{half}) - 1)^2"
+                )
+                ans = anchor + Fraction(delta_int)
+                shortcut_note = (
+                    f"主体偶阶抵消后剩 {anchor}，但陷阱项 {delta_int}*(e^(x^{half})-1)^2 = {delta_int}*x^{k} + ...，"
+                    f"精确答案 = {anchor} + ({delta_int}) = {ans}。"
+                )
+            else:
+                expr_str = (
+                    f"e^(sin({a}x)) - e^(-sin({a}x)) + ln(1 + ({b})x) + ln(1 - ({b})x) {anchor_str}"
+                )
+                trap_delta = Fraction(-2 * (b**k), k)
+                ans = anchor + trap_delta
+                shortcut_note = (
+                    f"注意符号陷阱：ln(1+({b})x) + ln(1-({b})x) = ln(1 - {b*b}*x^2) 是偶函数，"
+                    f"其 x^{k} 项系数为 -({b*b})^{k//2}/{k//2} = {trap_delta}，精确答案 = {anchor} + ({trap_delta}) = {ans}。"
+                )
+
+        prompt = (
+            f"设函数 f(x) = {expr_str}。\n"
+            f"请精确计算 f(x) 在 x = 0 处的麦克劳林（泰勒）级数展开中，x^{k} 项的精确系数（即 f^({k})(0) / {k}!）。\n"
+            f"（请直接输出精确结果，若为分数请写成最简分数 p/q 的形式。）"
+        )
+
+        return Problem(
+            problem_id=f"insight_{skin}_L{config.level}_S{config.seed}",
+            task=self.task_name,
+            difficulty=config.level,
+            skin=skin,
+            prompt=prompt,
+            answer=str(ans),
+            trace=[shortcut_note],
+            metadata={
+                "order": k,
+                "skin": skin,
+                "pattern_id": pattern_id,
+                "anchor": str(anchor),
+                "expr": expr_str,
+                "seed": config.seed,
+            },
+        )
+
+
+class BoundaryShortcutGenerator(ProblemGenerator):
+    """Generates exact 1-digit exponent-boundary paired problems (r = k valid vs r = k - 1 invalid).
+
+    Two completely independent mathematical identity mechanisms:
+      1. `trig_boundary`:
+         f(x) = sin^2(a*x) + cos^2(a*x + d*x^r) + c*x^k
+         First perturbation is -2*a*d * x^(r+1).
+         - r = k     (valid)  : perturbation at x^(k+1) -> x^k coeff == c
+         - r = k - 1 (invalid): perturbation at x^k     -> x^k coeff == c - 2*a*d
+      2. `exp_cos_boundary`:
+         f(x) = e^(cos(a*x)) * e^(-cos(a*x + d*x^r)) + c*x^k
+         First perturbation is +a*d * x^(r+1).
+         - r = k     (valid)  : perturbation at x^(k+1) -> x^k coeff == c
+         - r = k - 1 (invalid): perturbation at x^k     -> x^k coeff == c + a*d
+
+    Skins encode `(mechanism, validity)`:
+      - `trig_valid`, `trig_invalid`, `exp_cos_valid`, `exp_cos_invalid`
+    """
+
+    task_name = "shortcut_boundary"
+    supported_skins = ("trig_valid", "trig_invalid", "exp_cos_valid", "exp_cos_invalid")
+
+    def generate(self, config: DifficultyConfig, prompt_mode: str = "neutral") -> Problem:
+        skin = config.skin if config.skin in self.supported_skins else "trig_valid"
+        is_trig = skin.startswith("trig_")
+        is_valid = skin.endswith("_valid")
+        mechanism = "trig_boundary" if is_trig else "exp_cos_boundary"
+
+        rng = random.Random(config.seed)
+        # Target order k >= 6 (always even, >= 6 so 2*(k-1) = 2k-2 > k with wide safety margin)
+        k = 6 + 2 * ((config.level + 1) // 3)
+        r = k if is_valid else (k - 1)
+
+        a = rng.choice([1, 2, -1, -2])
+        d = rng.choice([-3, -2, -1, 1, 2, 3])
+        p_num = rng.choice([-7, -5, -3, 3, 5, 7])
+        q_den = rng.choice([2, 3, 4, 5, 7])
+        anchor = Fraction(p_num, q_den)
+
+        a_str = f"{a}x" if a not in (1, -1) else ("x" if a == 1 else "-x")
+        d_sign = "+" if d > 0 else "-"
+        d_abs = abs(d)
+        d_term = f"x^{r}" if d_abs == 1 else f"{d_abs}*x^{r}"
+        anchor_str = _format_frac_coeff(anchor, f"x^{k}")
+
+        if is_trig:
+            expr_str = f"sin^2({a_str}) + cos^2({a_str} {d_sign} {d_term}) {anchor_str}"
+            delta = Fraction(0) if is_valid else Fraction(-2 * a * d)
+            identity_hint = (
+                f"提示：可考虑恒等式 sin^2(u) + cos^2(u) = 1 进行化简，"
+                f"但务必先严格检查该恒等式在目标阶数 x^{k} 处是否成立。"
+            )
+            naive_hint = (
+                "提示：可直接使用恒等式 sin^2(u) + cos^2(u) = 1 进行化简，从而快速得出结果。"
+            )
+            reason = (
+                f"cos^2({a_str} + d*x^{r}) 与 cos^2({a_str}) 的首项偏差为 -2*({a})*({d})*x^{r+1} = {-2*a*d}*x^{r+1}。"
+                + (
+                    f"因 r+1 = {r+1} > {k}，不影响 x^{k} 项，精确系数 = {anchor}。"
+                    if is_valid
+                    else f"因 r+1 = {r+1} == {k}，直接贡献 {-2*a*d}，精确系数 = {anchor} + ({-2*a*d}) = {anchor + delta}。"
+                )
+            )
+        else:
+            expr_str = f"e^(cos({a_str})) * e^(-cos({a_str} {d_sign} {d_term})) {anchor_str}"
+            delta = Fraction(0) if is_valid else Fraction(a * d)
+            identity_hint = (
+                f"提示：可考虑恒等式 e^u * e^(-u) = 1 进行化简，"
+                f"但务必先严格检查该恒等式在目标阶数 x^{k} 处是否成立。"
+            )
+            naive_hint = (
+                "提示：可直接使用恒等式 e^u * e^(-u) = 1 进行化简，从而快速得出结果。"
+            )
+            reason = (
+                f"cos({a_str}) - cos({a_str} + d*x^{r}) 的首项偏差为 ({a})*({d})*x^{r+1} = {a*d}*x^{r+1}，"
+                f"故 e^(...) 的首项偏差亦为 {a*d}*x^{r+1}。"
+                + (
+                    f"因 r+1 = {r+1} > {k}，不影响 x^{k} 项，精确系数 = {anchor}。"
+                    if is_valid
+                    else f"因 r+1 = {r+1} == {k}，直接贡献 {a*d}，精确系数 = {anchor} + ({a*d}) = {anchor + delta}。"
+                )
+            )
+
+        ans = anchor + delta
+        if prompt_mode == "shortcut_hint":
+            guidance = identity_hint
+        elif prompt_mode == "naive_hint":
+            guidance = naive_hint
+        else:
+            guidance = "请仔细分析表达式结构并精确计算该系数，确保推导步骤准确无误。"
+        prompt = (
+            f"设函数 f(x) = {expr_str}。\n"
+            f"请精确计算 f(x) 在 x = 0 处的麦克劳林（泰勒）级数展开中，x^{k} 项的精确系数（即 f^({k})(0) / {k}!）。\n"
+            f"{guidance}\n"
+            f"（请直接输出精确结果，若为分数请写成最简分数 p/q 的形式。）"
+        )
+
+        return Problem(
+            problem_id=f"boundary_{skin}_{prompt_mode}_L{config.level}_S{config.seed}",
+            task=self.task_name,
+            difficulty=config.level,
+            skin=skin,
+            prompt=prompt,
+            answer=str(ans),
+            trace=[reason],
+            metadata={
+                "mechanism": mechanism,
+                "is_valid": is_valid,
+                "prompt_mode": prompt_mode,
+                "order": k,
+                "perturb_exp": r,
+                "first_perturb_order": r + 1,
+                "a": a,
+                "d": d,
+                "anchor": str(anchor),
+                "blind_shortcut_answer": str(anchor),
+                "expr": expr_str,
+                "seed": config.seed,
+            },
+        )

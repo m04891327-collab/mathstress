@@ -15,7 +15,9 @@ from typing import Any
 
 from mathstress.core import DifficultyConfig
 from mathstress.generators import (
+    BoundaryShortcutGenerator,
     DynamicGraphGenerator,
+    InsightTripletGenerator,
     IntegralDerivativeGenerator,
     OdeDerivativeGenerator,
     PiecewiseSequenceGenerator,
@@ -28,6 +30,8 @@ EVAL_GENERATORS = {
     "piecewise_smooth": PiecewiseSmoothGenerator(),
     "ode_ivp": OdeDerivativeGenerator(),
     "integral_deriv": IntegralDerivativeGenerator(),
+    "insight_triplet": InsightTripletGenerator(),
+    "shortcut_boundary": BoundaryShortcutGenerator(),
     "sequence": PiecewiseSequenceGenerator(),
     "graph_walk": DynamicGraphGenerator(),
 }
@@ -134,15 +138,20 @@ def call_openai_compatible(
     timeout: int = 90,
     max_retries: int = 2,
     extra_body: dict[str, Any] | None = None,
+    system_prompt: str | None = None,
+    prefix_messages: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Call an OpenAI-compatible /chat/completions endpoint with retry on 429/5xx."""
     url = base_url.rstrip("/") + "/chat/completions"
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_prompt if system_prompt is not None else SYSTEM_PROMPT},
+    ]
+    if prefix_messages:
+        messages.extend(prefix_messages)
+    messages.append({"role": "user", "content": user_prompt})
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
@@ -168,14 +177,20 @@ def call_openai_compatible(
                 raw = resp.read().decode("utf-8")
             elapsed = time.perf_counter() - t0
             body = json.loads(raw)
-            msg = body["choices"][0]["message"]
+            choice = body["choices"][0]
+            msg = choice["message"]
             content = msg.get("content") or ""
+            reasoning_content = msg.get("reasoning_content") or ""
             usage = body.get("usage") or {}
+            comp_details = usage.get("completion_tokens_details") or {}
             return {
                 "content": content,
                 "elapsed_sec": round(elapsed, 3),
                 "prompt_tokens": int(usage.get("prompt_tokens", 0)),
                 "completion_tokens": int(usage.get("completion_tokens", 0)),
+                "reasoning_tokens": int(comp_details.get("reasoning_tokens", 0) or 0),
+                "reasoning_chars": len(reasoning_content),
+                "finish_reason": str(choice.get("finish_reason") or ""),
                 "error": None,
             }
         except urllib.error.HTTPError as e:
@@ -195,6 +210,9 @@ def call_openai_compatible(
                 "elapsed_sec": round(elapsed, 3),
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "reasoning_chars": 0,
+                "finish_reason": "",
                 "error": last_err,
             }
         except Exception as e:
@@ -210,6 +228,9 @@ def call_openai_compatible(
                 "elapsed_sec": round(elapsed, 3),
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "reasoning_chars": 0,
+                "finish_reason": "",
                 "error": last_err,
             }
 
@@ -218,6 +239,9 @@ def call_openai_compatible(
         "elapsed_sec": 0.0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
+        "reasoning_tokens": 0,
+        "reasoning_chars": 0,
+        "finish_reason": "",
         "error": last_err or "Unknown error",
     }
 

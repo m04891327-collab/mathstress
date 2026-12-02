@@ -1,6 +1,8 @@
 """Procedural problem generators."""
 
 from mathstress.generators.calculus import (
+    BoundaryShortcutGenerator,
+    InsightTripletGenerator,
     IntegralDerivativeGenerator,
     OdeDerivativeGenerator,
     PiecewiseSmoothGenerator,
@@ -16,4 +18,6 @@ __all__ = [
     "PiecewiseSmoothGenerator",
     "OdeDerivativeGenerator",
     "IntegralDerivativeGenerator",
+    "InsightTripletGenerator",
+    "BoundaryShortcutGenerator",
 ]
